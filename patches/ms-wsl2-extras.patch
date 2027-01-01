@@ -1,0 +1,1053 @@
+--- a/kernel/dma/swiotlb.c
++++ b/kernel/dma/swiotlb.c
+@@ -2123,3 +2123,68 @@
+ 
+ RESERVEDMEM_OF_DECLARE(dma, "restricted-dma-pool", &rmem_swiotlb_ops);
+ #endif /* CONFIG_DMA_RESTRICTED_POOL */
++
++/**
++ * swiotlb_create_pool() - create a swiotlb pool from a physical memory region
++ * @base:	Physical base address of the region.
++ * @vaddr:	Virtual base address of the region.
++ * @size:	Size of the region in bytes.
++ * @name:	Name for debugfs (may be NULL).
++ *
++ * Allocates and initializes an io_tlb_mem with its default pool backed by the
++ * caller-provided physical memory.  The region must already be reserved (e.g.
++ * via memblock_reserve or firmware memory map) and within the linear mapping.
++ *
++ * The returned pool has force_bounce set so that streaming DMA is bounced
++ * through this region.  Assign it to dev->dma_io_tlb_mem to direct a device's
++ * DMA bounce buffering into this region.  Coherent DMA allocations
++ * (dma_alloc_coherent) are not affected and will use normal memory.
++ *
++ * Return: pointer to a new io_tlb_mem on success, ERR_PTR on failure.
++ */
++struct io_tlb_mem *swiotlb_create_pool(phys_addr_t base, void *vaddr,
++				       size_t size, const char *name)
++{
++	struct io_tlb_mem *mem;
++	struct io_tlb_pool *pool;
++	unsigned long nslabs = size >> IO_TLB_SHIFT;
++	unsigned int nareas = 1;
++
++	if (PageHighMem(pfn_to_page(PHYS_PFN(base))))
++		return ERR_PTR(-EINVAL);
++
++	mem = kzalloc(sizeof(*mem), GFP_KERNEL);
++	if (!mem)
++		return ERR_PTR(-ENOMEM);
++	pool = &mem->defpool;
++
++	pool->slots = kcalloc(nslabs, sizeof(*pool->slots), GFP_KERNEL);
++	if (!pool->slots) {
++		kfree(mem);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	pool->areas = kcalloc(nareas, sizeof(*pool->areas), GFP_KERNEL);
++	if (!pool->areas) {
++		kfree(pool->slots);
++		kfree(mem);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	set_memory_decrypted((unsigned long)phys_to_virt(base),
++			     size >> PAGE_SHIFT);
++	swiotlb_init_io_tlb_pool(pool, base, vaddr, nslabs, false, nareas);
++	mem->force_bounce = true;
++	mem->for_alloc = false;
++#ifdef CONFIG_SWIOTLB_DYNAMIC
++	spin_lock_init(&mem->lock);
++	INIT_LIST_HEAD_RCU(&mem->pools);
++#endif
++	add_mem_pool(mem, pool);
++	swiotlb_create_debugfs_files(mem, name ?: "swiotlb-pool");
++
++	pr_info("created restricted pool at %pa, size %zuMiB\n",
++		&base, size / SZ_1M);
++	return mem;
++}
++EXPORT_SYMBOL_GPL(swiotlb_create_pool);
+--- a/include/linux/swiotlb.h
++++ b/include/linux/swiotlb.h
+@@ -192,6 +192,8 @@
+ void __init swiotlb_adjust_size(unsigned long size);
+ phys_addr_t default_swiotlb_base(void);
+ phys_addr_t default_swiotlb_limit(void);
++struct io_tlb_mem *swiotlb_create_pool(phys_addr_t base, void* vaddr,
++		                       size_t size, const char *name);
+ #else
+ static inline void swiotlb_init(bool addressing_limited, unsigned int flags)
+ {
+--- a/drivers/pci/controller/pci-hyperv.c
++++ b/drivers/pci/controller/pci-hyperv.c
+@@ -52,6 +52,7 @@
+ #include <linux/acpi.h>
+ #include <linux/sizes.h>
+ #include <linux/of_irq.h>
++#include <linux/swiotlb.h>
+ #include <asm/mshyperv.h>
+ 
+ /*
+@@ -468,6 +469,42 @@
+ 
+ static int pci_ring_size = VMBUS_RING_SIZE(SZ_16K);
+ 
++static phys_addr_t hv_pci_swiotlb_base;
++static size_t hv_pci_swiotlb_size;
++static bool hv_pci_swiotlb_published;
++
++#ifndef MODULE
++/*
++ * Parse hv_pci_swiotlb=<size>; the base is picked when the driver
++ * initializes.  early_param is only available in built-in builds, so the
++ * dedicated pool feature is effectively built-in only; module builds fall
++ * back to the default swiotlb pool.
++ */
++static int __init early_hv_pci_swiotlb(char *p)
++{
++	char *end;
++
++	if (!*p)
++		return 0;
++
++	hv_pci_swiotlb_size = memparse(p, &end);
++	if (*end != '\0') {
++		pr_warn("hv_pci: ignoring hv_pci_swiotlb=%s; expected hv_pci_swiotlb=<size>\n",
++			p);
++		hv_pci_swiotlb_size = 0;
++		return 0;
++	}
++
++	if (hv_pci_swiotlb_size)
++		hv_pci_swiotlb_size = ALIGN(hv_pci_swiotlb_size, SZ_2M);
++
++	return 0;
++}
++early_param("hv_pci_swiotlb", early_hv_pci_swiotlb);
++#endif /* !MODULE */
++
++static struct io_tlb_mem *hv_pci_swiotlb_pool;
++
+ /*
+  * Driver specific state.
+  */
+@@ -2535,6 +2572,25 @@
+ }
+ 
+ /**
++ * hv_pci_assign_swiotlb() - assign dedicated swiotlb pool to bus devices
++ * @bus:	PCI bus whose devices should use the pool
++ *
++ * If a dedicated swiotlb pool was configured via hv_pci_swiotlb=,
++ * assign it to every device on the bus so their DMA bounce buffering
++ * uses the restricted region.
++ */
++static void hv_pci_assign_swiotlb(struct pci_bus *bus)
++{
++	struct pci_dev *dev;
++
++	if (!hv_pci_swiotlb_pool)
++		return;
++
++	list_for_each_entry(dev, &bus->devices, bus_list)
++		dev->dev.dma_io_tlb_mem = hv_pci_swiotlb_pool;
++}
++
++/**
+  * create_root_hv_pci_bus() - Expose a new root PCI bus
+  * @hbus:	Root PCI bus, as understood by this driver
+  *
+@@ -2557,6 +2613,7 @@
+ 	hv_pci_assign_numa_node(hbus);
+ 	pci_bus_assign_resources(bridge->bus);
+ 	hv_pci_assign_slots(hbus);
++	hv_pci_assign_swiotlb(bridge->bus);
+ 	pci_bus_add_devices(bridge->bus);
+ 	pci_unlock_rescan_remove();
+ 	hbus->state = hv_pcibus_installed;
+@@ -2828,6 +2885,7 @@
+ 		pci_scan_child_bus(hbus->bridge->bus);
+ 		hv_pci_assign_numa_node(hbus);
+ 		hv_pci_assign_slots(hbus);
++		hv_pci_assign_swiotlb(hbus->bridge->bus);
+ 		pci_unlock_rescan_remove();
+ 		break;
+ 
+@@ -4203,10 +4261,52 @@
+ 	},
+ };
+ 
++/* Publish swiotlb_{base,size} so userspace can forward the GPA to the host. */
++static ssize_t swiotlb_base_show(struct device_driver *drv, char *buf)
++{
++	return sysfs_emit(buf, "0x%llx\n",
++			  (unsigned long long)hv_pci_swiotlb_base);
++}
++static DRIVER_ATTR_RO(swiotlb_base);
++
++static ssize_t swiotlb_size_show(struct device_driver *drv, char *buf)
++{
++	return sysfs_emit(buf, "%zu\n", hv_pci_swiotlb_size);
++}
++static DRIVER_ATTR_RO(swiotlb_size);
++
++static void hv_pci_swiotlb_unpublish(void)
++{
++	if (!hv_pci_swiotlb_published)
++		return;
++	driver_remove_file(&hv_pci_drv.driver, &driver_attr_swiotlb_size);
++	driver_remove_file(&hv_pci_drv.driver, &driver_attr_swiotlb_base);
++	hv_pci_swiotlb_published = false;
++}
++
++static void hv_pci_swiotlb_publish(void)
++{
++	if (driver_create_file(&hv_pci_drv.driver, &driver_attr_swiotlb_base))
++		goto warn;
++	if (driver_create_file(&hv_pci_drv.driver, &driver_attr_swiotlb_size)) {
++		driver_remove_file(&hv_pci_drv.driver, &driver_attr_swiotlb_base);
++		goto warn;
++	}
++	hv_pci_swiotlb_published = true;
++	return;
++
++warn:
++	pr_warn("hv_pci: failed to publish swiotlb range to sysfs\n");
++}
++
+ static void __exit exit_hv_pci_drv(void)
+ {
++	hv_pci_swiotlb_unpublish();
++
+ 	vmbus_driver_unregister(&hv_pci_drv);
+ 
++	/* No swiotlb_destroy_pool() exists, so the backing pages are leaked. */
++
+ 	hvpci_block_ops.read_block = NULL;
+ 	hvpci_block_ops.write_block = NULL;
+ 	hvpci_block_ops.reg_blk_invalidate = NULL;
+@@ -4231,9 +4331,86 @@
+ 	hvpci_block_ops.write_block = hv_write_config_block;
+ 	hvpci_block_ops.reg_blk_invalidate = hv_register_block_invalidate;
+ 
+-	return vmbus_driver_register(&hv_pci_drv);
++	ret = vmbus_driver_register(&hv_pci_drv);
++	if (ret)
++		return ret;
++
++	if (hv_pci_swiotlb_pool)
++		hv_pci_swiotlb_publish();
++
++	return 0;
+ }
+ 
++#ifndef MODULE
++/*
++ * The dedicated swiotlb pool feature is built-in only: the cmdline parser
++ * uses early_param (unavailable in modules) and the allocation runs as a
++ * core_initcall so the buddy allocator hands us a 64 MiB DMA32 contiguous
++ * range with minimal fragmentation risk.  In module builds
++ * hv_pci_swiotlb_size stays 0 and the rest of the file's pool plumbing
++ * (probe, publish, exit) is naturally inert.
++ */
++#ifdef CONFIG_CONTIG_ALLOC
++/*
++ * Reserve the hv_pci swiotlb pool from the buddy allocator.  __GFP_DMA32
++ * keeps the range below 4 GiB; kernel ownership keeps Hyper-V page
++ * reporting from yanking the backing.  Gated on CONFIG_CONTIG_ALLOC.
++ */
++static int __init hv_pci_swiotlb_alloc_pool(void)
++{
++	phys_addr_t end;
++	unsigned long nr_pages;
++	struct page *pages;
++
++	if (!hv_pci_swiotlb_size)
++		return 0;
++
++	nr_pages = hv_pci_swiotlb_size >> PAGE_SHIFT;
++
++	/* UMA on WSL; first_online_node biases nothing in practice. */
++	pages = alloc_contig_pages(nr_pages,
++				   GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO,
++				   first_online_node, &node_online_map);
++	if (!pages) {
++		pr_warn("hv_pci: failed to allocate %zu-byte swiotlb pool below 4G; feature disabled\n",
++			hv_pci_swiotlb_size);
++		hv_pci_swiotlb_size = 0;
++		return 0;
++	}
++
++	hv_pci_swiotlb_base = page_to_phys(pages);
++	end = hv_pci_swiotlb_base + hv_pci_swiotlb_size;
++
++	pr_info("hv_pci: reserved swiotlb pool [%pa..%pa)\n",
++		&hv_pci_swiotlb_base, &end);
++
++	hv_pci_swiotlb_pool =
++		swiotlb_create_pool(hv_pci_swiotlb_base,
++				    phys_to_virt(hv_pci_swiotlb_base),
++				    hv_pci_swiotlb_size,
++				    "hv-pci-swiotlb");
++	if (IS_ERR(hv_pci_swiotlb_pool)) {
++		pr_err("hv_pci: failed to create swiotlb pool: %ld\n",
++		       PTR_ERR(hv_pci_swiotlb_pool));
++		hv_pci_swiotlb_pool = NULL;
++		free_contig_range(page_to_pfn(pages), nr_pages);
++		hv_pci_swiotlb_base = 0;
++		hv_pci_swiotlb_size = 0;
++	}
++
++	return 0;
++}
++#else
++static int __init hv_pci_swiotlb_alloc_pool(void)
++{
++	if (hv_pci_swiotlb_size)
++		pr_warn("hv_pci: CONFIG_CONTIG_ALLOC disabled; hv_pci_swiotlb= ignored\n");
++	return 0;
++}
++#endif
++core_initcall(hv_pci_swiotlb_alloc_pool);
++#endif /* !MODULE */
++
+ module_init(init_hv_pci_drv);
+ module_exit(exit_hv_pci_drv);
+ 
+--- a/drivers/hv/channel.c
++++ b/drivers/hv/channel.c
+@@ -1159,6 +1159,33 @@
+ 	return ret;
+ }
+ 
++/*
++ * Claim the next sub channel that has not been visited yet, or NULL once all
++ * of them have been.
++ *
++ * The list is re-read on every round because the caller sleeps, and both
++ * vmbus_onoffer_rescind() and the error path of vmbus_add_channel_work()
++ * remove entries meanwhile, so a cached next pointer can be freed.
++ * closer_owns is both the claim and the visited marker: while it is set,
++ * neither of those paths frees the channel.
++ */
++static struct vmbus_channel *vmbus_claim_next_sc(struct vmbus_channel *primary)
++{
++	struct vmbus_channel *sc, *claimed = NULL;
++
++	mutex_lock(&vmbus_connection.channel_mutex);
++	list_for_each_entry(sc, &primary->sc_list, sc_list) {
++		if (!sc->closer_owns) {
++			sc->closer_owns = true;
++			claimed = sc;
++			break;
++		}
++	}
++	mutex_unlock(&vmbus_connection.channel_mutex);
++
++	return claimed;
++}
++
+ /* disconnect ring - close all channels */
+ int vmbus_disconnect_ring(struct vmbus_channel *channel)
+ {
+@@ -1168,21 +1195,53 @@
+ 	if (channel->primary_channel != NULL)
+ 		return -EINVAL;
+ 
+-	list_for_each_entry_safe(cur_channel, tmp, &channel->sc_list, sc_list) {
+-		if (cur_channel->rescind)
++	while ((cur_channel = vmbus_claim_next_sc(channel)) != NULL) {
++		if (cur_channel->rescind) {
++			/*
++			 * The channel is claimed, so the rescind handler only
++			 * completes rescind_event rather than freeing it, and
++			 * this wait always makes progress.
++			 */
+ 			wait_for_completion(&cur_channel->rescind_event);
++		}
+ 
+ 		mutex_lock(&vmbus_connection.channel_mutex);
+-		if (vmbus_close_internal(cur_channel) == 0) {
++
++		ret = vmbus_close_internal(cur_channel);
++		if (ret == 0)
+ 			vmbus_free_ring(cur_channel);
+ 
+-			if (cur_channel->rescind)
+-				hv_process_channel_removal(cur_channel);
+-		}
++		/*
++		 * Free a rescinded channel here, including one the close
++		 * refused because it was never open: the rescind handler left
++		 * the teardown to this thread, and missing it leaks the relid,
++		 * so the next hot-add of the device fails.
++		 */
++		if (cur_channel->rescind)
++			hv_process_channel_removal(cur_channel);
++
+ 		mutex_unlock(&vmbus_connection.channel_mutex);
+ 	}
+ 
+ 	/*
++	 * Release the claim on the sub channels still listed.  A rescind
++	 * arriving from here on has to be free to tear them down itself; one
++	 * that arrived while they were claimed only completed rescind_event,
++	 * so those are freed here.
++	 */
++	mutex_lock(&vmbus_connection.channel_mutex);
++	list_for_each_entry_safe(cur_channel, tmp, &channel->sc_list, sc_list) {
++		if (!cur_channel->closer_owns)
++			continue;
++
++		if (cur_channel->rescind)
++			hv_process_channel_removal(cur_channel);
++		else
++			cur_channel->closer_owns = false;
++	}
++	mutex_unlock(&vmbus_connection.channel_mutex);
++
++	/*
+ 	 * Now close the primary.
+ 	 */
+ 	mutex_lock(&vmbus_connection.channel_mutex);
+--- a/drivers/hv/channel_mgmt.c
++++ b/drivers/hv/channel_mgmt.c
+@@ -377,7 +377,14 @@
+ static void free_channel(struct vmbus_channel *channel)
+ {
+ 	tasklet_kill(&channel->callback_event);
+-	vmbus_remove_channel_attr_group(channel);
++
++	/*
++	 * The attribute group only exists if vmbus_add_channel_kobj()
++	 * completed successfully.  Removing it otherwise makes kernfs
++	 * complain about every attribute in the group.
++	 */
++	if (channel->kobj.state_in_sysfs)
++		vmbus_remove_channel_attr_group(channel);
+ 
+ 	kobject_put(&channel->kobj);
+ }
+@@ -577,6 +584,20 @@
+ 	 */
+ 	newchannel->probe_done = true;
+ 
++	/*
++	 * If vmbus_onoffer_rescind() has claimed this channel it frees it once
++	 * it observes probe_done above, and if vmbus_disconnect_ring() has
++	 * claimed it, it tears it down itself; freeing it here would do it
++	 * twice, or leave the closer on freed memory.  Only a sub channel can
++	 * be handed over: for a primary channel the rescind handler has nothing
++	 * to remove it with.
++	 */
++	if (primary_channel != NULL &&
++	    (newchannel->rescind_ref || newchannel->closer_owns)) {
++		mutex_unlock(&vmbus_connection.channel_mutex);
++		return;
++	}
++
+ 	if (primary_channel == NULL)
+ 		list_del(&newchannel->listentry);
+ 	else
+@@ -1284,7 +1305,14 @@
+ 		 * 2. Then close the primary channel.
+ 		 */
+ 		mutex_lock(&vmbus_connection.channel_mutex);
+-		if (channel->state == CHANNEL_OPEN_STATE) {
++		if (channel->closer_owns) {
++			/*
++			 * The closer has claimed this channel and tears it
++			 * down itself; freeing it here would leave it on freed
++			 * memory.  Publish the completion instead.
++			 */
++			complete(&channel->rescind_event);
++		} else if (channel->state == CHANNEL_OPEN_STATE) {
+ 			/*
+ 			 * The channel is currently not open;
+ 			 * it is safe for us to cleanup the channel.
+--- a/drivers/hv/connection.c
++++ b/drivers/hv/connection.c
+@@ -199,8 +199,15 @@
+ 		goto cleanup;
+ 	}
+ 
++	/*
++	 * Rescind messages for different devices must be able to make
++	 * progress independently of each other, so this workqueue is
++	 * created with an unbounded concurrency level rather than with
++	 * create_workqueue(), which would limit it to one work item per
++	 * CPU.  vmbus_onoffer_rescind() is safe to run concurrently.
++	 */
+ 	vmbus_connection.rescind_work_queue =
+-		create_workqueue("hv_vmbus_rescind");
++		alloc_workqueue("hv_vmbus_rescind", WQ_UNBOUND, 0);
+ 	if (!vmbus_connection.rescind_work_queue) {
+ 		ret = -ENOMEM;
+ 		goto cleanup;
+--- a/drivers/hv/vmbus_drv.c
++++ b/drivers/hv/vmbus_drv.c
+@@ -2109,7 +2109,10 @@
+ 	ret = kobject_init_and_add(kobj, &vmbus_chan_ktype, NULL,
+ 				   "%u", relid);
+ 	if (ret) {
+-		kobject_put(kobj);
++		/*
++		 * The channel reference is dropped by the caller's error
++		 * handling path, which calls free_channel().
++		 */
+ 		return ret;
+ 	}
+ 
+@@ -2117,10 +2120,10 @@
+ 
+ 	if (ret) {
+ 		/*
+-		 * The calling functions' error handling paths will cleanup the
+-		 * empty channel directory.
++		 * Remove the empty channel directory here; the channel
++		 * reference is dropped by the caller's error handling path.
+ 		 */
+-		kobject_put(kobj);
++		kobject_del(kobj);
+ 		dev_err(device, "Unable to set up channel sysfs files\n");
+ 		return ret;
+ 	}
+--- a/drivers/net/hyperv/netvsc.c
++++ b/drivers/net/hyperv/netvsc.c
+@@ -31,6 +31,24 @@
+ 
+ static struct workqueue_struct *netvsc_wq;
+ 
++
++static int netvsc_wait_for_nvsp_response(struct hv_device *device,
++					 struct netvsc_device *net_device)
++{
++	struct net_device *ndev = hv_get_drvdata(device);
++
++	while (!wait_for_completion_timeout(&net_device->channel_init_wait, HZ)) {
++		if (device->channel->rescind) {
++			netdev_err(ndev,
++				   "NVSP message 0x%x aborted, channel rescinded\n",
++				   net_device->channel_init_pkt.hdr.msg_type);
++			return -ENODEV;
++		}
++	}
++
++	return 0;
++}
++
+ /*
+  * Switch the data path from the synthetic interface to the VF
+  * interface.
+@@ -87,7 +105,10 @@
+ 		}
+ 	}
+ 
+-	wait_for_completion(&nv_dev->channel_init_wait);
++	ret = netvsc_wait_for_nvsp_response(dev, nv_dev);
++	if (ret)
++		return ret;
++
+ 	net_device_ctx->data_path_is_vf = vf;
+ 
+ 	return 0;
+@@ -113,12 +134,24 @@
+ 	rdev = nvdev->extension;
+ 	if (rdev) {
+ 		ret = rndis_set_subchannel(rdev->ndev, nvdev, NULL);
++		nvdev->subchan_setup_active = false;
+ 		if (ret == 0) {
+ 			netif_device_attach(rdev->ndev);
+ 		} else {
+ 			/* fallback to only primary channel */
+-			for (i = 1; i < nvdev->num_chn; i++)
+-				netif_napi_del(&nvdev->chan_table[i].napi);
++			for (i = 1; i < nvdev->num_chn; i++) {
++				struct netvsc_channel *nvchan =
++					&nvdev->chan_table[i];
++
++				/*
++				 * netif_napi_del() requires the NAPI to be
++				 * disabled, and some sub channels may have
++				 * opened before the setup was aborted.
++				 */
++				netvsc_napi_disable(nvchan);
++
++				netif_napi_del(&nvchan->napi);
++			}
+ 
+ 			nvdev->max_chn = 1;
+ 			nvdev->num_chn = 1;
+@@ -429,7 +462,9 @@
+ 		goto cleanup;
+ 	}
+ 
+-	wait_for_completion(&net_device->channel_init_wait);
++	ret = netvsc_wait_for_nvsp_response(device, net_device);
++	if (ret)
++		goto cleanup;
+ 
+ 	/* Check the response */
+ 	resp = &init_packet->msg.v1_msg.send_recv_buf_complete;
+@@ -535,7 +570,9 @@
+ 		goto cleanup;
+ 	}
+ 
+-	wait_for_completion(&net_device->channel_init_wait);
++	ret = netvsc_wait_for_nvsp_response(device, net_device);
++	if (ret)
++		goto cleanup;
+ 
+ 	/* Check the response */
+ 	if (init_packet->msg.v1_msg.
+@@ -609,7 +646,9 @@
+ 	if (ret != 0)
+ 		return ret;
+ 
+-	wait_for_completion(&net_device->channel_init_wait);
++	ret = netvsc_wait_for_nvsp_response(device, net_device);
++	if (ret)
++		return ret;
+ 
+ 	if (init_packet->msg.init_msg.init_complete.status !=
+ 	    NVSP_STAT_SUCCESS)
+@@ -732,17 +771,24 @@
+ 
+ 	/* Disable NAPI and disassociate its context from the device. */
+ 	for (i = 0; i < net_device->num_chn; i++) {
++		struct netvsc_channel *nvchan = &net_device->chan_table[i];
++
+ 		/* See also vmbus_reset_channel_cb(). */
+-		/* only disable enabled NAPI channel */
+-		if (i < ndev->real_num_rx_queues) {
++		/*
++		 * netvsc_sc_open() already disables the NAPI of a sub channel
++		 * whose vmbus_open() failed, so only disable it if it is still
++		 * enabled.
++		 */
++		if (i < ndev->real_num_rx_queues &&
++		    atomic_read(&nvchan->napi_enabled)) {
+ 			netif_queue_set_napi(ndev, i, NETDEV_QUEUE_TYPE_TX,
+ 					     NULL);
+ 			netif_queue_set_napi(ndev, i, NETDEV_QUEUE_TYPE_RX,
+ 					     NULL);
+-			napi_disable(&net_device->chan_table[i].napi);
++			netvsc_napi_disable(nvchan);
+ 		}
+ 
+-		netif_napi_del(&net_device->chan_table[i].napi);
++		netif_napi_del(&nvchan->napi);
+ 	}
+ 
+ 	/*
+@@ -1836,6 +1882,7 @@
+ 	/* Enable NAPI handler before init callbacks */
+ 	netif_napi_add(ndev, &net_device->chan_table[0].napi, netvsc_poll);
+ 	napi_enable(&net_device->chan_table[0].napi);
++	atomic_set(&net_device->chan_table[0].napi_enabled, 1);
+ 	netif_queue_set_napi(ndev, 0, NETDEV_QUEUE_TYPE_RX,
+ 			     &net_device->chan_table[0].napi);
+ 	netif_queue_set_napi(ndev, 0, NETDEV_QUEUE_TYPE_TX,
+@@ -1883,7 +1930,7 @@
+ cleanup:
+ 	netif_queue_set_napi(ndev, 0, NETDEV_QUEUE_TYPE_TX, NULL);
+ 	netif_queue_set_napi(ndev, 0, NETDEV_QUEUE_TYPE_RX, NULL);
+-	napi_disable(&net_device->chan_table[0].napi);
++	netvsc_napi_disable(&net_device->chan_table[0]);
+ 	netif_napi_del(&net_device->chan_table[0].napi);
+ 
+ cleanup2:
+--- a/drivers/net/hyperv/netvsc_drv.c
++++ b/drivers/net/hyperv/netvsc_drv.c
+@@ -1031,6 +1031,7 @@
+ 
+ 	if (nvdev->num_chn > 1) {
+ 		ret = rndis_set_subchannel(ndev, nvdev, dev_info);
++		nvdev->subchan_setup_active = false;
+ 
+ 		/* if unavailable, just proceed with one queue */
+ 		if (ret) {
+@@ -2677,8 +2678,16 @@
+ 	if (vf_netdev)
+ 		netvsc_unregister_vf(vf_netdev);
+ 
+-	if (nvdev)
++	if (nvdev) {
++		/*
++		 * Stop the tx path before tearing down the rndis device, so
++		 * no new packets are queued to a possibly already-rescinded
++		 * VMBus channel while rndis_filter_device_remove() is
++		 * draining outstanding completions.
++		 */
++		netvsc_tx_disable(nvdev, net);
+ 		rndis_filter_device_remove(dev, nvdev);
++	}
+ 
+ 	unregister_netdevice(net);
+ 	list_del(&ndev_ctx->list);
+--- a/drivers/net/hyperv/hyperv_net.h
++++ b/drivers/net/hyperv/hyperv_net.h
+@@ -1136,6 +1136,7 @@
+ 	void *recv_buf; /* buffer to copy packets out from the receive buffer */
+ 	const struct vmpacket_descriptor *desc;
+ 	struct napi_struct napi;
++	atomic_t napi_enabled;
+ 	struct multi_send_data msd;
+ 	struct multi_recv_comp mrc;
+ 	atomic_t queue_sends;
+@@ -1149,6 +1150,23 @@
+ 	struct netvsc_stats_rx rx_stats;
+ };
+ 
++/*
++ * Disable a netvsc channel NAPI exactly once.  napi_disable() leaves
++ * NAPI_STATE_SCHED set and spins for as long as it is set, so a second call
++ * never returns, and it spins holding the netdev instance lock, which wedges
++ * every other netdev_lock() user and through them RTNL.  netvsc_sc_open() and
++ * the sub channel setup fallback are not serialised against each other, so
++ * claim the disable atomically.  Return true if this caller performed it.
++ */
++static inline bool netvsc_napi_disable(struct netvsc_channel *nvchan)
++{
++	if (atomic_cmpxchg(&nvchan->napi_enabled, 1, 0) != 1)
++		return false;
++
++	napi_disable(&nvchan->napi);
++	return true;
++}
++
+ /* Per netvsc device */
+ struct netvsc_device {
+ 	u32 nvsp_version;
+@@ -1189,6 +1207,8 @@
+ 	u32 netvsc_gso_max_size;
+ 
+ 	atomic_t open_chn;
++	atomic_t open_chn_ok;
++	bool subchan_setup_active;
+ 	struct work_struct subchan_work;
+ 	wait_queue_head_t subchan_open;
+ 
+--- a/drivers/net/hyperv/rndis_filter.c
++++ b/drivers/net/hyperv/rndis_filter.c
+@@ -127,6 +127,39 @@
+ 	kfree(req);
+ }
+ 
++/*
++ * Has the primary vmbus channel been rescinded, e.g. because the vNIC is
++ * being hot-removed?  Once it is, the host stops processing the ring buffer,
++ * so every unbounded wait on host activity in this file has to give up.
++ */
++static bool netvsc_channel_rescinded(struct net_device *ndev)
++{
++	struct net_device_context *ndev_ctx = netdev_priv(ndev);
++
++	return ndev_ctx->device_ctx->channel->rescind;
++}
++
++/*
++ * Wait for the host to respond to an RNDIS request.  Several callers hold
++ * RTNL across this wait, and blocking forever there deadlocks the rescind
++ * handler, which needs RTNL too.  Setting of chan->rescind does not wake the
++ * completion, so poll it.  Returns -ENODEV once the channel is gone.
++ */
++static int rndis_wait_for_response(struct rndis_device *dev,
++				   struct rndis_request *request)
++{
++	while (!wait_for_completion_timeout(&request->wait_event, HZ)) {
++		if (netvsc_channel_rescinded(dev->ndev)) {
++			netdev_err(dev->ndev,
++				   "RNDIS request 0x%x aborted, channel rescinded\n",
++				   request->request_msg.ndis_msg_type);
++			return -ENODEV;
++		}
++	}
++
++	return 0;
++}
++
+ static void dump_rndis_message(struct net_device *netdev,
+ 			       const struct rndis_message *rndis_msg,
+ 			       const void *data)
+@@ -695,7 +728,9 @@
+ 	if (ret != 0)
+ 		goto cleanup;
+ 
+-	wait_for_completion(&request->wait_event);
++	ret = rndis_wait_for_response(dev, request);
++	if (ret != 0)
++		goto cleanup;
+ 
+ 	/* Copy the response back */
+ 	query_complete = &request->response_msg.msg.query_complete;
+@@ -835,7 +870,9 @@
+ 	if (ret != 0)
+ 		goto cleanup;
+ 
+-	wait_for_completion(&request->wait_event);
++	ret = rndis_wait_for_response(rdev, request);
++	if (ret != 0)
++		goto cleanup;
+ 
+ 	set_complete = &request->response_msg.msg.set_complete;
+ 	if (set_complete->status != RNDIS_STATUS_SUCCESS)
+@@ -891,7 +928,10 @@
+ 	if (ret != 0)
+ 		goto cleanup;
+ 
+-	wait_for_completion(&request->wait_event);
++	ret = rndis_wait_for_response(rdev, request);
++	if (ret != 0)
++		goto cleanup;
++
+ 	set_complete = &request->response_msg.msg.set_complete;
+ 	if (set_complete->status != RNDIS_STATUS_SUCCESS) {
+ 		netdev_err(ndev, "Fail to set offload on host side:0x%x\n",
+@@ -958,7 +998,10 @@
+ 	if (ret != 0)
+ 		goto cleanup;
+ 
+-	wait_for_completion(&request->wait_event);
++	ret = rndis_wait_for_response(rdev, request);
++	if (ret != 0)
++		goto cleanup;
++
+ 	set_complete = &request->response_msg.msg.set_complete;
+ 	if (set_complete->status == RNDIS_STATUS_SUCCESS) {
+ 		if (!(flag & NDIS_RSS_PARAM_FLAG_DISABLE_RSS) &&
+@@ -1046,8 +1089,9 @@
+ 
+ 	ret = rndis_filter_send_request(dev, request);
+ 	if (ret == 0) {
+-		wait_for_completion(&request->wait_event);
+-		dev->filter = new_filter;
++		ret = rndis_wait_for_response(dev, request);
++		if (ret == 0)
++			dev->filter = new_filter;
+ 	}
+ 
+ 	put_rndis_request(dev, request);
+@@ -1111,7 +1155,11 @@
+ 		goto cleanup;
+ 	}
+ 
+-	wait_for_completion(&request->wait_event);
++	ret = rndis_wait_for_response(dev, request);
++	if (ret != 0) {
++		dev->state = RNDIS_DEV_UNINITIALIZED;
++		goto cleanup;
++	}
+ 
+ 	init_complete = &request->response_msg.msg.init_complete;
+ 	status = init_complete->status;
+@@ -1176,8 +1224,21 @@
+ 	/* Force flag to be ordered before waiting */
+ 	wmb();
+ 
+-	/* Wait for all send completions */
+-	wait_event(nvdev->wait_drain, netvsc_device_idle(nvdev));
++	/*
++	 * Wait for all send/recv completions to drain.  A rescinded channel
++	 * never delivers them, and this is the wait that keeps the guest from
++	 * sending CHANNELMSG_RELID_RELEASED.  It is on a waitqueue rather than
++	 * a completion, so it cannot use rndis_wait_for_response().
++	 */
++	while (true) {
++		wait_event_timeout(nvdev->wait_drain,
++				   netvsc_device_idle(nvdev) ||
++				   netvsc_channel_rescinded(dev->ndev),
++				   HZ);
++		if (netvsc_device_idle(nvdev) ||
++		    netvsc_channel_rescinded(dev->ndev))
++			break;
++	}
+ 
+ 	if (request)
+ 		put_rndis_request(dev, request);
+@@ -1257,21 +1318,33 @@
+ 	 * out if napi was not enabled.
+ 	 */
+ 	napi_enable(&nvchan->napi);
+-	netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_RX,
+-			     &nvchan->napi);
+-	netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_TX,
+-			     &nvchan->napi);
++	atomic_set(&nvchan->napi_enabled, 1);
++
++	/*
++	 * netif_queue_set_napi() requires RTNL, which this callback does not
++	 * hold once rndis_set_subchannel() has returned early on rescind.
++	 */
++	if (nvscdev->subchan_setup_active) {
++		netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_RX,
++				     &nvchan->napi);
++		netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_TX,
++				     &nvchan->napi);
++	}
+ 
+ 	ret = vmbus_open(new_sc, netvsc_ring_bytes,
+ 			 netvsc_ring_bytes, NULL, 0,
+ 			 netvsc_channel_cb, nvchan);
+ 	if (ret != 0) {
+ 		netdev_notice(ndev, "sub channel open failed: %d\n", ret);
+-		netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_TX,
+-				     NULL);
+-		netif_queue_set_napi(ndev, chn_index, NETDEV_QUEUE_TYPE_RX,
+-				     NULL);
+-		napi_disable(&nvchan->napi);
++		if (nvscdev->subchan_setup_active) {
++			netif_queue_set_napi(ndev, chn_index,
++					     NETDEV_QUEUE_TYPE_TX, NULL);
++			netif_queue_set_napi(ndev, chn_index,
++					     NETDEV_QUEUE_TYPE_RX, NULL);
++		}
++		netvsc_napi_disable(nvchan);
++	} else {
++		atomic_inc(&nvscdev->open_chn_ok);
+ 	}
+ 
+ 	if (atomic_inc_return(&nvscdev->open_chn) == nvscdev->num_chn)
+@@ -1294,6 +1367,8 @@
+ 
+ 	ASSERT_RTNL();
+ 
++	nvdev->subchan_setup_active = true;
++
+ 	memset(init_packet, 0, sizeof(struct nvsp_message));
+ 	init_packet->hdr.msg_type = NVSP_MSG5_TYPE_SUBCHANNEL;
+ 	init_packet->msg.v5_msg.subchn_req.op = NVSP_SUBCHANNEL_ALLOCATE;
+@@ -1311,7 +1386,18 @@
+ 		return ret;
+ 	}
+ 
+-	wait_for_completion(&nvdev->channel_init_wait);
++	/*
++	 * A rescinded channel never completes this, and this function is
++	 * called with RTNL held, which would block the rescind handler in
++	 * netvsc_remove() forever.  Bail out once the channel is gone.
++	 */
++	while (!wait_for_completion_timeout(&nvdev->channel_init_wait, HZ)) {
++		if (netvsc_channel_rescinded(ndev)) {
++			netdev_err(ndev, "sub channel allocate aborted, channel rescinded\n");
++			return -ENODEV;
++		}
++	}
++
+ 	if (init_packet->msg.v5_msg.subchn_comp.status != NVSP_STAT_SUCCESS) {
+ 		netdev_err(ndev, "sub channel request failed\n");
+ 		return -EIO;
+@@ -1325,9 +1411,32 @@
+ 	nvdev->num_chn = 1 +
+ 		init_packet->msg.v5_msg.subchn_comp.num_subchannels;
+ 
+-	/* wait for all sub channels to open */
+-	wait_event(nvdev->subchan_open,
+-		   atomic_read(&nvdev->open_chn) == nvdev->num_chn);
++	/*
++	 * Wait for all sub channels to open.  If the device is rescinded while
++	 * they are being offered, netvsc_sc_open() is not called for the
++	 * remaining ones and open_chn never reaches num_chn.
++	 */
++	while (atomic_read(&nvdev->open_chn) != nvdev->num_chn &&
++	       !netvsc_channel_rescinded(ndev)) {
++		wait_event_timeout(nvdev->subchan_open,
++				   atomic_read(&nvdev->open_chn) == nvdev->num_chn ||
++				   netvsc_channel_rescinded(ndev),
++				   HZ);
++	}
++
++	if (netvsc_channel_rescinded(ndev)) {
++		netdev_err(ndev, "sub channel open aborted, channel rescinded\n");
++		return -ENODEV;
++	}
++
++	/*
++	 * open_chn counts the sub channels netvsc_sc_open() was called for,
++	 * not the ones that opened.  If none opened, the device is gone.
++	 */
++	if (nvdev->num_chn > 1 && !atomic_read(&nvdev->open_chn_ok)) {
++		netdev_err(ndev, "no sub channel could be opened, device is gone\n");
++		return -ENODEV;
++	}
+ 
+ 	for (i = 0; i < VRSS_SEND_TAB_SIZE; i++)
+ 		ndev_ctx->tx_table[i] = i % nvdev->num_chn;
+@@ -1577,6 +1686,7 @@
+ 	}
+ 
+ 	atomic_set(&net_device->open_chn, 1);
++	atomic_set(&net_device->open_chn_ok, 0);
+ 	vmbus_set_sc_create_callback(dev->channel, netvsc_sc_open);
+ 
+ 	for (i = 1; i < net_device->num_chn; i++) {
+--- a/include/linux/hyperv.h
++++ b/include/linux/hyperv.h
+@@ -832,7 +832,9 @@
+ 	u8 monitor_bit;
+ 
+ 	bool rescind; /* got rescind msg */
+-	bool rescind_ref; /* got rescind msg, got channel reference */
++	bool rescind_ref;
++	/* Set by vmbus_disconnect_ring() to claim a sub channel and mark it visited. */
++	bool closer_owns; /* got rescind msg, got channel reference */
+ 	struct completion rescind_event;
+ 
+ 	struct vmbus_gpadl ringbuffer_gpadlhandle;
+@@ -1825,3 +1827,19 @@
+ #define page_to_hvpfn(page)	(page_to_pfn(page) * NR_HV_HYP_PAGES_IN_PAGE)
+ 
+ #endif /* _HYPERV_H */
++
++/*
++ * GPU paravirtualization global DXGK channel
++ * {DDE9CBC0-5060-4436-9448-EA1254A5D177}
++ */
++#define HV_GPUP_DXGK_GLOBAL_GUID \
++	.guid = GUID_INIT(0xdde9cbc0, 0x5060, 0x4436, 0x94, 0x48, \
++			  0xea, 0x12, 0x54, 0xa5, 0xd1, 0x77)
++
++/*
++ * GPU paravirtualization per virtual GPU DXGK channel
++ * {6E382D18-3336-4F4B-ACC4-2B7703D4DF4A}
++ */
++#define HV_GPUP_DXGK_VGPU_GUID \
++	.guid = GUID_INIT(0x6e382d18, 0x3336, 0x4f4b, 0xac, 0xc4, \
++			  0x2b, 0x77, 0x3, 0xd4, 0xdf, 0x4a)
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1815,6 +1815,15 @@
+ 	fc->max_pages_limit = min_t(unsigned int, fc->max_pages_limit,
+ 				    virtqueue_size - FUSE_HEADER_OVERHEAD);
+ 
++	/*
++	 * Also bound requests by the transport's maximum single DMA mapping
++	 * size (e.g. swiotlb's 256 KiB cap) so the guest never builds a
++	 * request whose buffer cannot be DMA-mapped.
++	 */
++	fc->max_pages_limit = min_t(unsigned int, fc->max_pages_limit,
++				    virtio_max_dma_size(fs->vqs[VQ_REQUEST].vq->vdev)
++					>> PAGE_SHIFT);
++
+ 	fsc->s_fs_info = fm;
+ 	sb = sget_fc(fsc, virtio_fs_test_super, set_anon_super_fc);
+ 	if (fsc->s_fs_info)
+--- a/drivers/hv/Kconfig
++++ b/drivers/hv/Kconfig
+@@ -109,4 +109,6 @@
+ 
+ 	  If unsure, say N.
+ 
++source "drivers/hv/dxgkrnl/Kconfig"
++
+ endmenu
+--- a/drivers/hv/Makefile
++++ b/drivers/hv/Makefile
+@@ -25,3 +25,5 @@
+ ifneq ($(CONFIG_MSHV_ROOT)$(CONFIG_MSHV_VTL),)
+ 	obj-y += mshv_common.o
+ endif
++
++obj-$(CONFIG_DXGKRNL)		+= dxgkrnl/
